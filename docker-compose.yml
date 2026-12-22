@@ -1,0 +1,21 @@
+services:
+  finance-portal:
+    build: .
+    container_name: finance-portal
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3002:3002"
+    environment:
+      NODE_ENV: production
+      PORT: "3002"
+      DATABASE_PATH: /app/data/portal.db
+      SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set in .env}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      PORTAL_NAME: ${PORTAL_NAME:-Charlton Shaw Finance}
+      TOTP_ISSUER: ${TOTP_ISSUER:-Charlton Shaw Finance}
+      SESSION_MAX_AGE_DAYS: ${SESSION_MAX_AGE_DAYS:-30}
+    volumes:
+      - finance_portal_data:/app/data
+
+volumes:
+  finance_portal_data:
