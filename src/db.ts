@@ -163,14 +163,20 @@ export function getDb(overridePath?: string): DatabaseSync {
     );
   }
 
-  // Ensure CSHabitat app is registered (also migrates existing databases)
+  // Add show_in_portal column if missing (safe migration for existing databases)
+  const appCols = db.prepare("PRAGMA table_info(apps)").all() as Array<{ name: string }>;
+  if (!appCols.some((c) => c.name === "show_in_portal")) {
+    db.exec("ALTER TABLE apps ADD COLUMN show_in_portal INTEGER NOT NULL DEFAULT 1;");
+  }
+
+  // Ensure CSHabitat app is registered for SSO (hidden from the Finance Portal homepage)
   const habitatExists = db
     .prepare("SELECT slug FROM apps WHERE slug = ?")
     .get("habitat");
   if (!habitatExists) {
     db.prepare(
-      `INSERT INTO apps (slug, name, description, url_path, icon, available_roles, sort_order)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`
+      `INSERT INTO apps (slug, name, description, url_path, icon, available_roles, sort_order, show_in_portal)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 0)`
     ).run(
       "habitat",
       "CSHabitat",
@@ -191,6 +197,8 @@ export function getDb(overridePath?: string): DatabaseSync {
     for (const admin of admins) {
       grantRole.run(admin.id);
     }
+  } else {
+    db.prepare("UPDATE apps SET show_in_portal = 0 WHERE slug = 'habitat'").run();
   }
 
   dbInstance = db;

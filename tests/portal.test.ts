@@ -337,6 +337,14 @@ describe("finance-portal HTTP & forward_auth", () => {
       expect(habitatOk.status).toBe(200);
       expect(habitatOk.headers.get("x-auth-user-email")).toBe("sven@charltonshaw.co.uk");
       expect(habitatOk.headers.get("x-auth-user-role")).toBe("admin");
+
+      // CSHabitat is hidden from the Finance Portal homepage launcher
+      const meRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { Cookie: adminCookie },
+      });
+      const meData = (await meRes.json()) as { apps: Array<{ slug: string }> };
+      expect(meData.apps.some((a) => a.slug === "habitat")).toBe(false);
+      expect(meData.apps.some((a) => a.slug === "uk")).toBe(true);
     } finally {
       config.cookieDomain = prevDomain;
       config.portalUrl = prevPortalUrl;

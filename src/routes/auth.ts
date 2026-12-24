@@ -103,7 +103,7 @@ authRouter.get("/me", (req, res) => {
       `SELECT a.slug, a.name, a.description, a.url_path, a.icon, r.role
        FROM user_app_roles r
        JOIN apps a ON a.slug = r.app_slug
-       WHERE r.user_id = ?
+       WHERE r.user_id = ? AND a.show_in_portal = 1
        ORDER BY a.sort_order ASC, a.name ASC`
     )
     .all(user.id) as Array<{
