@@ -11,6 +11,7 @@
     "start": "node dist/server.cjs"
   },
   "dependencies": {
+    "@simplewebauthn/server": "^14.2.1",
     "express": "^4.21.2",
     "qrcode": "^1.5.4",
     "zod": "^3.24.2"

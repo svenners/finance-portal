@@ -35,6 +35,19 @@ export interface UserAppRoleRow {
   role: string;
 }
 
+export interface PasskeyRow {
+  id: string;
+  user_id: string;
+  name: string;
+  public_key: string;
+  counter: number;
+  device_type: string;
+  backed_up: number;
+  transports: string; // JSON array of strings
+  last_used_at: string | null;
+  created_at: string;
+}
+
 let dbInstance: DatabaseSync | null = null;
 
 export function getDb(overridePath?: string): DatabaseSync {
@@ -105,6 +118,20 @@ export function getDb(overridePath?: string): DatabaseSync {
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
+
+    CREATE TABLE IF NOT EXISTS passkeys (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL DEFAULT 'Passkey',
+      public_key TEXT NOT NULL,
+      counter INTEGER NOT NULL DEFAULT 0,
+      device_type TEXT NOT NULL DEFAULT 'singleDevice',
+      backed_up INTEGER NOT NULL DEFAULT 0,
+      transports TEXT NOT NULL DEFAULT '[]',
+      last_used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
   `);
 
   // Seed default Charlton Shaw Finance apps if table is empty

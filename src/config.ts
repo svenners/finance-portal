@@ -23,4 +23,7 @@ export const config = {
     Number(process.env.SESSION_MAX_AGE_DAYS || 30) * 24 * 60 * 60 * 1000,
   portalName: process.env.PORTAL_NAME || "Charlton Shaw Finance",
   totpIssuer: process.env.TOTP_ISSUER || "Charlton Shaw Finance",
+  rpId: process.env.RP_ID || "",
+  rpOrigin: process.env.RP_ORIGIN || "",
+  rpName: process.env.RP_NAME || process.env.PORTAL_NAME || "Charlton Shaw Finance",
 };

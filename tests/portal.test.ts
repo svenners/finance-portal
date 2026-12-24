@@ -131,4 +131,151 @@ describe("finance-portal HTTP & forward_auth", () => {
     });
     expect(ukDenied.status).toBe(403);
   });
+
+  it("supports passwordless passkey options, cryptographic login, and removal", async () => {
+    const crypto = await import("node:crypto");
+
+    // 1. Setup admin user
+    const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        name: "Sven Admin",
+        email: "sven@charltonshaw.co.uk",
+        password: "VeryStrongPassword123!",
+      }),
+    });
+    expect(setupRes.status).toBe(201);
+    const setupData = (await setupRes.json()) as { user: { id: string } };
+    const adminCookie = setupRes.headers.get("set-cookie")!.split(";")[0];
+
+    // 2. Unauthenticated passkey list is 401; authenticated returns empty list
+    const unauthList = await fetch(`${baseUrl}/api/auth/passkeys`);
+    expect(unauthList.status).toBe(401);
+
+    const listRes = await fetch(`${baseUrl}/api/auth/passkeys`, {
+      headers: { Cookie: adminCookie },
+    });
+    expect(listRes.status).toBe(200);
+    expect(((await listRes.json()) as { passkeys: unknown[] }).passkeys).toEqual([]);
+
+    // 3. Registration options require residentKey + userVerification for passwordless login
+    const regOptsRes = await fetch(`${baseUrl}/api/auth/passkeys/register/options`, {
+      method: "POST",
+      headers: { Cookie: adminCookie },
+    });
+    expect(regOptsRes.status).toBe(200);
+    const regOpts = (await regOptsRes.json()) as {
+      challenge: string;
+      authenticatorSelection?: { residentKey?: string; userVerification?: string };
+    };
+    expect(regOpts.challenge).toBeTruthy();
+    expect(regOpts.authenticatorSelection?.residentKey).toBe("required");
+    expect(regOpts.authenticatorSelection?.userVerification).toBe("required");
+
+    // 4. Generate a real ECDSA P-256 keypair and store its COSE public key in the DB
+    const { publicKey, privateKey } = crypto.generateKeyPairSync("ec", {
+      namedCurve: "P-256",
+    });
+    const jwk = publicKey.export({ format: "jwk" }) as { x: string; y: string };
+    const xBuf = Buffer.from(jwk.x, "base64url");
+    const yBuf = Buffer.from(jwk.y, "base64url");
+    // CBOR map { 1: 2 (EC2), 3: -7 (ES256), -1: 1 (P-256), -2: x, -3: y }
+    const cosePublicKey = Buffer.concat([
+      Buffer.from([0xa5, 0x01, 0x02, 0x03, 0x26, 0x20, 0x01, 0x21, 0x58, 0x20]),
+      xBuf,
+      Buffer.from([0x22, 0x58, 0x20]),
+      yBuf,
+    ]);
+    const credId = Buffer.from("test-passkey-cred-1").toString("base64url");
+
+    getDb()
+      .prepare(
+        `INSERT INTO passkeys (id, user_id, name, public_key, counter, device_type, backed_up, transports)
+         VALUES (?, ?, ?, ?, 0, 'multiDevice', 1, '["internal"]')`
+      )
+      .run(credId, setupData.user.id, "MacBook Touch ID", cosePublicKey.toString("base64url"));
+
+    // 5. Request passwordless login options (no email required)
+    const loginOptsRes = await fetch(`${baseUrl}/api/auth/passkeys/login/options`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    expect(loginOptsRes.status).toBe(200);
+    const { challengeId, options } = (await loginOptsRes.json()) as {
+      challengeId: string;
+      options: { challenge: string; rpId: string };
+    };
+    expect(challengeId).toBeTruthy();
+    expect(options.challenge).toBeTruthy();
+
+    // 6. Build and sign a valid WebAuthn assertion (UP=1 | UV=1 => flags 0x05, counter=1)
+    const clientDataJSON = Buffer.from(
+      JSON.stringify({
+        type: "webauthn.get",
+        challenge: options.challenge,
+        origin: baseUrl,
+        crossOrigin: false,
+      })
+    );
+    const rpIdHash = crypto.createHash("sha256").update(options.rpId).digest();
+    const flags = Buffer.from([0x05]); // UP + UV
+    const signCount = Buffer.alloc(4);
+    signCount.writeUInt32BE(1, 0);
+    const authenticatorData = Buffer.concat([rpIdHash, flags, signCount]);
+    const clientDataHash = crypto.createHash("sha256").update(clientDataJSON).digest();
+    const signature = crypto.sign(
+      "sha256",
+      Buffer.concat([authenticatorData, clientDataHash]),
+      privateKey
+    );
+
+    const verifyRes = await fetch(`${baseUrl}/api/auth/passkeys/login/verify`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        challengeId,
+        next: "/uk",
+        response: {
+          id: credId,
+          rawId: credId,
+          type: "public-key",
+          clientExtensionResults: {},
+          response: {
+            clientDataJSON: clientDataJSON.toString("base64url"),
+            authenticatorData: authenticatorData.toString("base64url"),
+            signature: signature.toString("base64url"),
+          },
+        },
+      }),
+    });
+    expect(verifyRes.status).toBe(200);
+    const verifyData = (await verifyRes.json()) as {
+      success: boolean;
+      redirectTo: string;
+      user: { email: string };
+    };
+    expect(verifyData.success).toBe(true);
+    expect(verifyData.redirectTo).toBe("/uk");
+    expect(verifyData.user.email).toBe("sven@charltonshaw.co.uk");
+
+    const passkeyCookie = verifyRes.headers.get("set-cookie")!.split(";")[0];
+    const fwdOk = await fetch(`${baseUrl}/api/forward-auth?app=uk`, {
+      headers: { Cookie: passkeyCookie, Accept: "text/html", "X-Forwarded-Uri": "/uk" },
+    });
+    expect(fwdOk.status).toBe(200);
+
+    // 7. Delete passkey
+    const delRes = await fetch(`${baseUrl}/api/auth/passkeys/${encodeURIComponent(credId)}`, {
+      method: "DELETE",
+      headers: { Cookie: passkeyCookie },
+    });
+    expect(delRes.status).toBe(200);
+
+    const listAfter = await fetch(`${baseUrl}/api/auth/passkeys`, {
+      headers: { Cookie: passkeyCookie },
+    });
+    expect(((await listAfter.json()) as { passkeys: unknown[] }).passkeys).toEqual([]);
+  });
 });

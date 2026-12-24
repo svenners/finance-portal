@@ -1,9 +1,17 @@
 import crypto from "node:crypto";
-import { Router } from "express";
+import { Router, type Request } from "express";
 import { z } from "zod";
 import QRCode from "qrcode";
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+} from "@simplewebauthn/server";
 import { config } from "../config.js";
-import { getDb, logAudit, type AppRow, type UserRow } from "../db.js";
+import { getDb, logAudit, type AppRow, type PasskeyRow, type UserRow } from "../db.js";
 import {
   buildOtpAuthUri,
   decryptSecret,
@@ -319,4 +327,356 @@ authRouter.post("/revoke-other-sessions", requireAuth, (req, res) => {
     .prepare("DELETE FROM sessions WHERE user_id = ? AND id != ?")
     .run(req.authUser!.id, req.authUser!.sessionId);
   res.json({ success: true });
+});
+
+// ---------------------------------------------------------------------------
+// Passkeys (WebAuthn passwordless authentication)
+// ---------------------------------------------------------------------------
+
+interface PendingChallenge {
+  challenge: string;
+  rpID: string;
+  rpOrigin: string | string[];
+  expiresAt: number;
+}
+
+const PASSKEY_CHALLENGE_TTL_MS = 5 * 60 * 1000;
+const pendingRegChallenges = new Map<string, PendingChallenge>();
+const pendingAuthChallenges = new Map<string, PendingChallenge>();
+
+function pruneExpiredChallenges(map: Map<string, PendingChallenge>): void {
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now > v.expiresAt) map.delete(k);
+  }
+}
+
+function getRpConfig(req: Request): {
+  rpID: string;
+  rpOrigin: string | string[];
+  rpName: string;
+} {
+  const rawHost = (req.get("x-forwarded-host") || req.get("host") || "localhost")
+    .split(",")[0]
+    .trim();
+  const hostNoPort = rawHost.split(":")[0];
+  const proto = (req.get("x-forwarded-proto") || req.protocol || "https")
+    .split(",")[0]
+    .trim();
+
+  const rpID = config.rpId || hostNoPort;
+  const configuredOrigins = config.rpOrigin
+    ? config.rpOrigin
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+  const rpOrigin =
+    configuredOrigins.length > 1
+      ? configuredOrigins
+      : configuredOrigins[0] || `${proto}://${rawHost}`;
+
+  return { rpID, rpOrigin, rpName: config.rpName };
+}
+
+function parseTransports(raw: string): string[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((t) => typeof t === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
+authRouter.get("/passkeys", requireAuth, (req, res) => {
+  const rows = getDb()
+    .prepare(
+      `SELECT id, name, device_type, backed_up, last_used_at, created_at
+       FROM passkeys
+       WHERE user_id = ?
+       ORDER BY created_at DESC`
+    )
+    .all(req.authUser!.id) as Array<{
+    id: string;
+    name: string;
+    device_type: string;
+    backed_up: number;
+    last_used_at: string | null;
+    created_at: string;
+  }>;
+
+  res.json({
+    passkeys: rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      deviceType: r.device_type,
+      backedUp: r.backed_up === 1,
+      lastUsedAt: r.last_used_at,
+      createdAt: r.created_at,
+    })),
+  });
+});
+
+authRouter.post("/passkeys/register/options", requireAuth, async (req, res) => {
+  pruneExpiredChallenges(pendingRegChallenges);
+  const { rpID, rpOrigin, rpName } = getRpConfig(req);
+  const existing = getDb()
+    .prepare("SELECT id, transports FROM passkeys WHERE user_id = ?")
+    .all(req.authUser!.id) as Array<{ id: string; transports: string }>;
+
+  const options = await generateRegistrationOptions({
+    rpName,
+    rpID,
+    userID: new TextEncoder().encode(req.authUser!.id),
+    userName: req.authUser!.email,
+    userDisplayName: req.authUser!.name,
+    attestationType: "none",
+    excludeCredentials: existing.map((p) => ({
+      id: p.id,
+      transports: parseTransports(p.transports),
+    })),
+    authenticatorSelection: {
+      residentKey: "required",
+      userVerification: "required",
+    },
+  });
+
+  pendingRegChallenges.set(req.authUser!.id, {
+    challenge: options.challenge,
+    rpID,
+    rpOrigin,
+    expiresAt: Date.now() + PASSKEY_CHALLENGE_TTL_MS,
+  });
+
+  res.json(options);
+});
+
+authRouter.post("/passkeys/register/verify", requireAuth, async (req, res) => {
+  const pending = pendingRegChallenges.get(req.authUser!.id);
+  pendingRegChallenges.delete(req.authUser!.id);
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    res.status(400).json({ error: "Passkey registration challenge expired. Please try again." });
+    return;
+  }
+
+  const response = req.body?.response as RegistrationResponseJSON | undefined;
+  if (!response || typeof response !== "object") {
+    res.status(400).json({ error: "Missing passkey registration response." });
+    return;
+  }
+
+  const rawName = typeof req.body?.name === "string" ? req.body.name.trim() : "";
+  const passkeyName = (rawName || "Passkey").slice(0, 80);
+
+  try {
+    const verification = await verifyRegistrationResponse({
+      response,
+      expectedChallenge: pending.challenge,
+      expectedOrigin: pending.rpOrigin,
+      expectedRPID: pending.rpID,
+      requireUserVerification: true,
+    });
+
+    if (!verification.verified || !verification.registrationInfo) {
+      res.status(400).json({ error: "Passkey verification failed." });
+      return;
+    }
+
+    const { credential, credentialDeviceType, credentialBackedUp } =
+      verification.registrationInfo;
+    const publicKeyBase64Url = Buffer.from(credential.publicKey).toString("base64url");
+    const transports = JSON.stringify(credential.transports || []);
+
+    getDb()
+      .prepare(
+        `INSERT INTO passkeys (id, user_id, name, public_key, counter, device_type, backed_up, transports)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        credential.id,
+        req.authUser!.id,
+        passkeyName,
+        publicKeyBase64Url,
+        credential.counter,
+        credentialDeviceType,
+        credentialBackedUp ? 1 : 0,
+        transports
+      );
+
+    logAudit(
+      { id: req.authUser!.id, email: req.authUser!.email },
+      "passkey_register",
+      passkeyName
+    );
+
+    res.status(201).json({
+      success: true,
+      passkey: {
+        id: credential.id,
+        name: passkeyName,
+        deviceType: credentialDeviceType,
+        backedUp: credentialBackedUp,
+      },
+    });
+  } catch (err) {
+    res.status(400).json({ error: (err as Error).message || "Passkey registration failed." });
+  }
+});
+
+authRouter.delete("/passkeys/:id", requireAuth, (req, res) => {
+  const passkeyId = String(req.params.id || "");
+  const db = getDb();
+  const existing = db
+    .prepare("SELECT id, name FROM passkeys WHERE id = ? AND user_id = ?")
+    .get(passkeyId, req.authUser!.id) as { id: string; name: string } | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: "Passkey not found." });
+    return;
+  }
+
+  db.prepare("DELETE FROM passkeys WHERE id = ? AND user_id = ?").run(
+    existing.id,
+    req.authUser!.id
+  );
+  logAudit(
+    { id: req.authUser!.id, email: req.authUser!.email },
+    "passkey_delete",
+    existing.name
+  );
+  res.json({ success: true });
+});
+
+authRouter.post("/passkeys/login/options", rateLimit(30), async (req, res) => {
+  pruneExpiredChallenges(pendingAuthChallenges);
+  const { rpID, rpOrigin } = getRpConfig(req);
+  const email =
+    typeof req.body?.email === "string" ? req.body.email.trim().toLowerCase() : "";
+
+  let allowCredentials: Array<{ id: string; transports?: string[] }> | undefined;
+  if (email) {
+    const db = getDb();
+    const user = db
+      .prepare("SELECT id FROM users WHERE email = ? AND is_active = 1")
+      .get(email) as { id: string } | undefined;
+    if (user) {
+      const creds = db
+        .prepare("SELECT id, transports FROM passkeys WHERE user_id = ?")
+        .all(user.id) as Array<{ id: string; transports: string }>;
+      if (creds.length > 0) {
+        allowCredentials = creds.map((c) => ({
+          id: c.id,
+          transports: parseTransports(c.transports),
+        }));
+      }
+    }
+  }
+
+  const options = await generateAuthenticationOptions({
+    rpID,
+    userVerification: "required",
+    allowCredentials,
+  });
+
+  const challengeId = crypto.randomUUID();
+  pendingAuthChallenges.set(challengeId, {
+    challenge: options.challenge,
+    rpID,
+    rpOrigin,
+    expiresAt: Date.now() + PASSKEY_CHALLENGE_TTL_MS,
+  });
+
+  res.json({ challengeId, options });
+});
+
+authRouter.post("/passkeys/login/verify", rateLimit(30), async (req, res) => {
+  const challengeId = typeof req.body?.challengeId === "string" ? req.body.challengeId : "";
+  const response = req.body?.response as AuthenticationResponseJSON | undefined;
+  const next = typeof req.body?.next === "string" ? req.body.next : undefined;
+
+  const pending = pendingAuthChallenges.get(challengeId);
+  pendingAuthChallenges.delete(challengeId);
+
+  if (!pending || Date.now() > pending.expiresAt) {
+    res.status(400).json({ error: "Passkey sign-in expired. Please try again." });
+    return;
+  }
+
+  if (!response || typeof response !== "object" || typeof response.id !== "string") {
+    res.status(400).json({ error: "Invalid passkey response." });
+    return;
+  }
+
+  const db = getDb();
+  const passkey = db
+    .prepare("SELECT * FROM passkeys WHERE id = ?")
+    .get(response.id) as PasskeyRow | undefined;
+
+  if (!passkey) {
+    res.status(401).json({ error: "Recognized passkey not found for this portal." });
+    return;
+  }
+
+  const user = db
+    .prepare("SELECT * FROM users WHERE id = ?")
+    .get(passkey.user_id) as UserRow | undefined;
+
+  if (!user) {
+    res.status(401).json({ error: "User account not found." });
+    return;
+  }
+
+  if (user.is_active !== 1) {
+    res.status(403).json({ error: "This account has been disabled. Contact an administrator." });
+    return;
+  }
+
+  try {
+    const verification = await verifyAuthenticationResponse({
+      response,
+      expectedChallenge: pending.challenge,
+      expectedOrigin: pending.rpOrigin,
+      expectedRPID: pending.rpID,
+      requireUserVerification: true,
+      credential: {
+        id: passkey.id,
+        publicKey: new Uint8Array(Buffer.from(passkey.public_key, "base64url")),
+        counter: passkey.counter,
+        transports: parseTransports(passkey.transports),
+      },
+    });
+
+    if (!verification.verified) {
+      res.status(401).json({ error: "Passkey verification failed." });
+      return;
+    }
+
+    db.prepare(
+      `UPDATE passkeys
+       SET counter = ?, backed_up = ?, last_used_at = datetime('now')
+       WHERE id = ?`
+    ).run(
+      verification.authenticationInfo.newCounter,
+      verification.authenticationInfo.credentialBackedUp ? 1 : 0,
+      passkey.id
+    );
+
+    const token = createSession(user.id, req.ip, req.headers["user-agent"]);
+    setSessionCookie(res, token);
+    logAudit({ id: user.id, email: user.email }, "login_passkey", `${user.email} (${passkey.name})`);
+
+    res.json({
+      success: true,
+      redirectTo: safeNextUrl(next),
+      user: {
+        id: user.id,
+        email: user.email,
+        name: user.name,
+        isAdmin: user.is_admin === 1,
+      },
+    });
+  } catch (err) {
+    res.status(401).json({ error: (err as Error).message || "Passkey verification failed." });
+  }
 });

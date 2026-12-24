@@ -6,6 +6,7 @@ const state = {
   user: null,
   apps: [],
   view: "portal", // portal | security | admin-users | admin-apps | admin-audit
+  passkeys: [],
   adminUsers: [],
   adminApps: [],
   auditLogs: [],
@@ -14,6 +15,42 @@ const state = {
   loginRequiresTotp: false,
   totpSetup: null,
 };
+
+function supportsPasskeys() {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.PublicKeyCredential !== "undefined" &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.credentials !== "undefined"
+  );
+}
+
+function base64urlToUint8Array(base64url) {
+  const pad = "=".repeat((4 - (base64url.length % 4)) % 4);
+  const base64 = (base64url + pad).replace(/-/g, "+").replace(/_/g, "/");
+  const raw = atob(base64);
+  const out = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+  return out;
+}
+
+function bufferToBase64url(buffer) {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function defaultPasskeyName() {
+  const ua = navigator.userAgent || "";
+  if (/iPhone/i.test(ua)) return "iPhone";
+  if (/iPad/i.test(ua)) return "iPad";
+  if (/Macintosh|Mac OS X/i.test(ua)) return "Mac";
+  if (/Windows/i.test(ua)) return "Windows PC";
+  if (/Android/i.test(ua)) return "Android Device";
+  if (/Linux/i.test(ua)) return "Linux Device";
+  return "Passkey";
+}
 
 function esc(str) {
   return String(str ?? "")
@@ -64,7 +101,8 @@ function navigate(path, view) {
   state.view = view;
   state.flash = null;
   state.modal = null;
-  if (view === "admin-users") loadAdminUsers();
+  if (view === "security") loadPasskeys();
+  else if (view === "admin-users") loadAdminUsers();
   else if (view === "admin-apps") loadAdminApps();
   else if (view === "admin-audit") loadAuditLogs();
   else render();
@@ -79,10 +117,13 @@ async function bootstrap() {
     state.user = data.user;
     state.apps = data.apps || [];
     syncViewFromPath();
-    if (state.authenticated && state.user?.isAdmin) {
-      if (state.view === "admin-users") await loadAdminUsers();
-      else if (state.view === "admin-apps") await loadAdminApps();
-      else if (state.view === "admin-audit") await loadAuditLogs();
+    if (state.authenticated) {
+      if (state.view === "security") await loadPasskeys();
+      else if (state.user?.isAdmin) {
+        if (state.view === "admin-users") await loadAdminUsers();
+        else if (state.view === "admin-apps") await loadAdminApps();
+        else if (state.view === "admin-audit") await loadAuditLogs();
+      }
     }
   } catch (err) {
     state.flash = { type: "error", text: err.message };
@@ -90,6 +131,16 @@ async function bootstrap() {
     state.loading = false;
     render();
   }
+}
+
+async function loadPasskeys() {
+  try {
+    const data = await api("/api/auth/passkeys");
+    state.passkeys = data.passkeys || [];
+  } catch (err) {
+    state.flash = { type: "error", text: err.message };
+  }
+  render();
 }
 
 async function loadAdminUsers() {
@@ -166,7 +217,7 @@ function renderLoginView() {
         <form id="login-form">
           <div class="field">
             <label>Email Address</label>
-            <input name="email" type="email" required autocomplete="username" value="${esc(state.lastEmail || "")}" placeholder="user@charltonshaw.co.uk" />
+            <input name="email" type="email" required autocomplete="username webauthn" value="${esc(state.lastEmail || "")}" placeholder="user@charltonshaw.co.uk" />
           </div>
           <div class="field">
             <label>Password</label>
@@ -184,6 +235,16 @@ function renderLoginView() {
             ${state.loginRequiresTotp ? "Verify Code & Sign In" : "Sign In"}
           </button>
         </form>
+        ${
+          supportsPasskeys()
+            ? `
+              <div class="auth-divider"><span>or</span></div>
+              <button class="btn btn-secondary btn-block" type="button" id="passkey-login-btn">
+                Sign in with Passkey
+              </button>
+            `
+            : ""
+        }
       </div>
     </div>
   `;
@@ -307,14 +368,79 @@ function renderSecurityView() {
         </div>
       `;
 
+  const passkeyRows =
+    state.passkeys.length > 0
+      ? `
+        <div class="table-wrap" style="margin-top:1rem">
+          <table>
+            <thead>
+              <tr>
+                <th>Passkey</th>
+                <th>Type</th>
+                <th>Last Used</th>
+                <th>Added</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              ${state.passkeys
+                .map(
+                  (pk) => `
+                  <tr>
+                    <td><strong>${esc(pk.name)}</strong></td>
+                    <td>
+                      <span class="badge ${pk.backedUp ? "" : "badge-muted"}">
+                        ${pk.backedUp ? "Synced" : "Device-bound"}
+                      </span>
+                    </td>
+                    <td>${esc(pk.lastUsedAt || "Never")}</td>
+                    <td>${esc(pk.createdAt)}</td>
+                    <td style="text-align:right">
+                      <button class="btn btn-danger btn-sm" data-delete-passkey="${esc(pk.id)}" data-passkey-name="${esc(pk.name)}">Remove</button>
+                    </td>
+                  </tr>
+                `
+                )
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `
+      : `<p style="font-size:0.84rem;color:var(--muted);margin:0.85rem 0 0">No passkeys registered yet.</p>`;
+
+  const passkeysCard = `
+    <div class="card">
+      <div class="row-between" style="flex-wrap:wrap;gap:0.75rem">
+        <div>
+          <strong>Passkeys (Passwordless Sign-In)</strong>
+          <div style="font-size:0.84rem;color:var(--muted)">
+            Sign in with Touch ID, Face ID, Windows Hello, or a security key without entering a password or 2FA code.
+          </div>
+        </div>
+      </div>
+      ${
+        supportsPasskeys()
+          ? `
+            <form id="register-passkey-form" class="passkey-form">
+              <input name="name" maxlength="80" placeholder="Device name (e.g. ${esc(defaultPasskeyName())})" value="${esc(defaultPasskeyName())}" />
+              <button class="btn btn-primary btn-sm" type="submit" id="register-passkey-btn">Add Passkey</button>
+            </form>
+          `
+          : `<p style="font-size:0.84rem;color:var(--warn);margin:0.75rem 0 0">Passkeys require a supported browser over HTTPS.</p>`
+      }
+      ${passkeyRows}
+    </div>
+  `;
+
   return `
     <div class="page-head">
       <div>
         <h1>Account Security</h1>
-        <p>Manage your password, 2FA, and active sessions across all applications.</p>
+        <p>Manage your passkeys, password, 2FA, and active sessions across all applications.</p>
       </div>
     </div>
     ${renderFlash()}
+    ${passkeysCard}
     <div class="card">${totpCard}</div>
     <div class="card">
       <h3 style="margin-top:0">Change Password</h3>
@@ -707,6 +833,152 @@ function bindEvents() {
       }
     });
   }
+
+  const passkeyLoginBtn = document.getElementById("passkey-login-btn");
+  if (passkeyLoginBtn) {
+    passkeyLoginBtn.addEventListener("click", async () => {
+      passkeyLoginBtn.disabled = true;
+      passkeyLoginBtn.textContent = "Waiting for passkey...";
+      try {
+        const emailInput = document.querySelector('#login-form input[name="email"]');
+        const email = emailInput ? emailInput.value.trim() : "";
+        const { challengeId, options } = await api("/api/auth/passkeys/login/options", {
+          method: "POST",
+          body: JSON.stringify(email ? { email } : {}),
+        });
+
+        const publicKey = {
+          ...options,
+          challenge: base64urlToUint8Array(options.challenge),
+          allowCredentials: (options.allowCredentials || []).map((c) => ({
+            ...c,
+            id: base64urlToUint8Array(c.id),
+          })),
+        };
+
+        const cred = await navigator.credentials.get({ publicKey });
+        if (!cred) throw new Error("Passkey sign-in was cancelled.");
+
+        const assertion = {
+          id: cred.id,
+          rawId: bufferToBase64url(cred.rawId),
+          type: cred.type,
+          authenticatorAttachment: cred.authenticatorAttachment || undefined,
+          clientExtensionResults: cred.getClientExtensionResults
+            ? cred.getClientExtensionResults()
+            : {},
+          response: {
+            clientDataJSON: bufferToBase64url(cred.response.clientDataJSON),
+            authenticatorData: bufferToBase64url(cred.response.authenticatorData),
+            signature: bufferToBase64url(cred.response.signature),
+            userHandle: cred.response.userHandle
+              ? bufferToBase64url(cred.response.userHandle)
+              : undefined,
+          },
+        };
+
+        const res = await api("/api/auth/passkeys/login/verify", {
+          method: "POST",
+          body: JSON.stringify({
+            challengeId,
+            response: assertion,
+            next: getNextParam(),
+          }),
+        });
+        window.location.href = res.redirectTo || "/";
+      } catch (err) {
+        const msg =
+          err?.name === "NotAllowedError"
+            ? "Passkey sign-in was cancelled or timed out."
+            : err?.message || "Passkey sign-in failed.";
+        setFlash("error", msg);
+      }
+    });
+  }
+
+  const registerPasskeyForm = document.getElementById("register-passkey-form");
+  if (registerPasskeyForm) {
+    registerPasskeyForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("register-passkey-btn");
+      const fd = new FormData(registerPasskeyForm);
+      const name = String(fd.get("name") || "").trim() || defaultPasskeyName();
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Waiting for device...";
+      }
+      try {
+        const options = await api("/api/auth/passkeys/register/options", {
+          method: "POST",
+        });
+
+        const publicKey = {
+          ...options,
+          challenge: base64urlToUint8Array(options.challenge),
+          user: {
+            ...options.user,
+            id: base64urlToUint8Array(options.user.id),
+          },
+          excludeCredentials: (options.excludeCredentials || []).map((c) => ({
+            ...c,
+            id: base64urlToUint8Array(c.id),
+          })),
+        };
+
+        const cred = await navigator.credentials.create({ publicKey });
+        if (!cred) throw new Error("Passkey registration was cancelled.");
+
+        const attestation = {
+          id: cred.id,
+          rawId: bufferToBase64url(cred.rawId),
+          type: cred.type,
+          authenticatorAttachment: cred.authenticatorAttachment || undefined,
+          clientExtensionResults: cred.getClientExtensionResults
+            ? cred.getClientExtensionResults()
+            : {},
+          response: {
+            clientDataJSON: bufferToBase64url(cred.response.clientDataJSON),
+            attestationObject: bufferToBase64url(cred.response.attestationObject),
+            transports: cred.response.getTransports ? cred.response.getTransports() : undefined,
+            publicKeyAlgorithm: cred.response.getPublicKeyAlgorithm
+              ? cred.response.getPublicKeyAlgorithm()
+              : undefined,
+          },
+        };
+
+        await api("/api/auth/passkeys/register/verify", {
+          method: "POST",
+          body: JSON.stringify({ name, response: attestation }),
+        });
+
+        await loadPasskeys();
+        setFlash("success", `Passkey "${name}" registered for passwordless sign-in.`);
+      } catch (err) {
+        const msg =
+          err?.name === "NotAllowedError"
+            ? "Passkey registration was cancelled or timed out."
+            : err?.name === "InvalidStateError"
+              ? "This device already has a passkey registered for your account."
+              : err?.message || "Passkey registration failed.";
+        setFlash("error", msg);
+      }
+    });
+  }
+
+  document.querySelectorAll("[data-delete-passkey]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      const id = btn.getAttribute("data-delete-passkey");
+      const name = btn.getAttribute("data-passkey-name") || "this passkey";
+      if (!confirm(`Remove passkey "${name}"?`)) return;
+      try {
+        await api(`/api/auth/passkeys/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await loadPasskeys();
+        setFlash("success", `Removed passkey "${name}".`);
+      } catch (err) {
+        setFlash("error", err.message);
+      }
+    });
+  });
 
   const logoutBtn = document.getElementById("logout-btn");
   if (logoutBtn) {
