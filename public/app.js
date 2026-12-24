@@ -615,7 +615,7 @@ function renderModal() {
 function render() {
   const root = document.getElementById("app");
   if (state.loading) {
-    root.innerHTML = `<div class="auth-wrap"><p style="color:var(--muted)">Loading...</p></div>`;
+    root.innerHTML = `<div class="auth-wrap"><p style="color:rgba(255,255,255,0.85)">Loading...</p></div>`;
     return;
   }
   if (state.needsSetup) {
