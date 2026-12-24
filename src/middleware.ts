@@ -44,6 +44,7 @@ export function setSessionCookie(res: Response, token: string): void {
     secure: config.cookieSecure,
     maxAge: config.sessionMaxAgeMs,
     path: "/",
+    ...(config.cookieDomain ? { domain: config.cookieDomain } : {}),
   });
 }
 
@@ -54,6 +55,7 @@ export function clearSessionCookie(res: Response): void {
     secure: config.cookieSecure,
     maxAge: 0,
     path: "/",
+    ...(config.cookieDomain ? { domain: config.cookieDomain } : {}),
   });
 }
 
@@ -116,13 +118,31 @@ export function requireAdmin(req: Request, res: Response, next: NextFunction): v
   next();
 }
 
+export function isTrustedSubdomainHost(host: string): boolean {
+  const cleanHost = host.trim().toLowerCase().split(":")[0];
+  if (!cleanHost) return false;
+  const parent = config.cookieDomain.replace(/^\./, "").toLowerCase();
+  if (!parent) return false;
+  return cleanHost === parent || cleanHost.endsWith(`.${parent}`);
+}
+
 export function safeNextUrl(input: unknown): string {
   if (typeof input !== "string") return "/";
   const trimmed = input.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.includes("\\")) {
-    return "/";
+  if (trimmed.startsWith("/") && !trimmed.startsWith("//") && !trimmed.includes("\\")) {
+    return trimmed;
   }
-  return trimmed;
+  if (trimmed.startsWith("https://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.protocol === "https:" && isTrustedSubdomainHost(parsed.hostname)) {
+        return parsed.toString();
+      }
+    } catch {
+      return "/";
+    }
+  }
+  return "/";
 }
 
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();

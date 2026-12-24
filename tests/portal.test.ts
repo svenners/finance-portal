@@ -278,4 +278,68 @@ describe("finance-portal HTTP & forward_auth", () => {
     });
     expect(((await listAfter.json()) as { passkeys: unknown[] }).passkeys).toEqual([]);
   });
+
+  it("supports cross-subdomain SSO for habitat.charltonshaw.co.uk", async () => {
+    const { config } = await import("../src/config.js");
+    const { safeNextUrl } = await import("../src/middleware.js");
+    const prevDomain = config.cookieDomain;
+    const prevPortalUrl = config.portalUrl;
+
+    config.cookieDomain = ".charltonshaw.co.uk";
+    config.portalUrl = "https://finance.charltonshaw.co.uk";
+
+    try {
+      // safeNextUrl allows trusted sibling subdomains and blocks external hosts
+      expect(safeNextUrl("https://habitat.charltonshaw.co.uk/dashboard")).toBe(
+        "https://habitat.charltonshaw.co.uk/dashboard"
+      );
+      expect(safeNextUrl("https://evil.example.com/phish")).toBe("/");
+
+      // Unauthenticated request from habitat.charltonshaw.co.uk redirects to finance portal login
+      const unauthHabitat = await fetch(`${baseUrl}/api/forward-auth?app=habitat`, {
+        redirect: "manual",
+        headers: {
+          Accept: "text/html",
+          "X-Forwarded-Host": "habitat.charltonshaw.co.uk",
+          "X-Forwarded-Uri": "/",
+        },
+      });
+      expect(unauthHabitat.status).toBe(302);
+      expect(unauthHabitat.headers.get("location")).toBe(
+        "https://finance.charltonshaw.co.uk/login?next=https%3A%2F%2Fhabitat.charltonshaw.co.uk%2F"
+      );
+
+      // Setup admin user and verify Domain=.charltonshaw.co.uk is set on Set-Cookie
+      const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: "Sven Admin",
+          email: "sven@charltonshaw.co.uk",
+          password: "VeryStrongPassword123!",
+        }),
+      });
+      expect(setupRes.status).toBe(201);
+      const rawSetCookie = setupRes.headers.get("set-cookie") || "";
+      expect(rawSetCookie.toLowerCase()).toContain("domain=.charltonshaw.co.uk");
+
+      const adminCookie = rawSetCookie.split(";")[0];
+
+      // Authenticated admin passes forward_auth for habitat with admin role
+      const habitatOk = await fetch(`${baseUrl}/api/forward-auth?app=habitat`, {
+        headers: {
+          Cookie: adminCookie,
+          Accept: "text/html",
+          "X-Forwarded-Host": "habitat.charltonshaw.co.uk",
+          "X-Forwarded-Uri": "/",
+        },
+      });
+      expect(habitatOk.status).toBe(200);
+      expect(habitatOk.headers.get("x-auth-user-email")).toBe("sven@charltonshaw.co.uk");
+      expect(habitatOk.headers.get("x-auth-user-role")).toBe("admin");
+    } finally {
+      config.cookieDomain = prevDomain;
+      config.portalUrl = prevPortalUrl;
+    }
+  });
 });

@@ -36,7 +36,13 @@ const createAppSchema = z.object({
     .regex(/^[a-z0-9-]+$/, "Slug must contain only lowercase letters, digits, and hyphens"),
   name: z.string().trim().min(1).max(80),
   description: z.string().trim().max(240).default(""),
-  urlPath: z.string().trim().startsWith("/"),
+  urlPath: z
+    .string()
+    .trim()
+    .refine(
+      (v) => v.startsWith("/") || v.startsWith("https://"),
+      "URL path must start with / or https://"
+    ),
   icon: z.string().trim().max(20).default("app"),
   availableRoles: z.array(z.string().trim().min(1)).min(1),
 });

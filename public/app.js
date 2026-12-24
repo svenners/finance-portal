@@ -83,8 +83,10 @@ function setFlash(type, text) {
 
 function getNextParam() {
   const params = new URLSearchParams(window.location.search);
-  const next = params.get("next") || "/";
-  return next.startsWith("/") && !next.startsWith("//") ? next : "/";
+  const next = (params.get("next") || "/").trim();
+  if (next.startsWith("/") && !next.startsWith("//")) return next;
+  if (next.startsWith("https://")) return next;
+  return "/";
 }
 
 function syncViewFromPath() {

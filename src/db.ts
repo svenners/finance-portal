@@ -134,7 +134,7 @@ export function getDb(overridePath?: string): DatabaseSync {
     CREATE INDEX IF NOT EXISTS idx_passkeys_user ON passkeys(user_id);
   `);
 
-  // Seed default Charlton Shaw Finance apps if table is empty
+  // Seed default Charlton Shaw apps if table is empty
   const appCount = (
     db.prepare("SELECT COUNT(*) AS c FROM apps").get() as { c: number }
   ).c;
@@ -161,6 +161,36 @@ export function getDb(overridePath?: string): DatabaseSync {
       JSON.stringify(["owner", "editor", "accountant"]),
       2
     );
+  }
+
+  // Ensure CSHabitat app is registered (also migrates existing databases)
+  const habitatExists = db
+    .prepare("SELECT slug FROM apps WHERE slug = ?")
+    .get("habitat");
+  if (!habitatExists) {
+    db.prepare(
+      `INSERT INTO apps (slug, name, description, url_path, icon, available_roles, sort_order)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      "habitat",
+      "CSHabitat",
+      "Multi-property renovation & property management hub",
+      "https://habitat.charltonshaw.co.uk",
+      "hb",
+      JSON.stringify(["admin"]),
+      3
+    );
+
+    // Grant existing active super admins access to CSHabitat automatically
+    const admins = db
+      .prepare("SELECT id FROM users WHERE is_admin = 1 AND is_active = 1")
+      .all() as Array<{ id: string }>;
+    const grantRole = db.prepare(
+      "INSERT OR IGNORE INTO user_app_roles (user_id, app_slug, role) VALUES (?, 'habitat', 'admin')"
+    );
+    for (const admin of admins) {
+      grantRole.run(admin.id);
+    }
   }
 
   dbInstance = db;

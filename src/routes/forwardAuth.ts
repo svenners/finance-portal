@@ -1,6 +1,7 @@
 import { Router } from "express";
+import { config } from "../config.js";
 import { getDb } from "../db.js";
-import { resolveSessionUser, safeNextUrl } from "../middleware.js";
+import { isTrustedSubdomainHost, resolveSessionUser, safeNextUrl } from "../middleware.js";
 
 export const forwardAuthRouter = Router();
 
@@ -18,8 +19,36 @@ function escapeHtml(value: string): string {
     .replace(/"/g, "&quot;");
 }
 
+function buildLoginRedirect(forwardedHost: string, forwardedUri: string): string {
+  const cleanHost = forwardedHost.trim().toLowerCase().split(":")[0];
+  let portalHost = "";
+  if (config.portalUrl) {
+    try {
+      portalHost = new URL(config.portalUrl).hostname.toLowerCase();
+    } catch {
+      portalHost = "";
+    }
+  }
+
+  const isCrossSubdomain =
+    Boolean(config.portalUrl) &&
+    Boolean(cleanHost) &&
+    cleanHost !== portalHost &&
+    isTrustedSubdomainHost(cleanHost);
+
+  if (isCrossSubdomain) {
+    const safePath = safeNextUrl(forwardedUri);
+    const fullNext = safeNextUrl(`https://${cleanHost}${safePath}`);
+    return `${config.portalUrl}/login?next=${encodeURIComponent(fullNext)}`;
+  }
+
+  const nextTarget = encodeURIComponent(safeNextUrl(forwardedUri));
+  return `/login?next=${nextTarget}`;
+}
+
 forwardAuthRouter.get("/forward-auth", (req, res) => {
   const forwardedUri = String(req.headers["x-forwarded-uri"] || "/");
+  const forwardedHost = String(req.headers["x-forwarded-host"] || "");
   const accept = String(req.headers["accept"] || "");
   const apiReq = isApiRequest(forwardedUri, accept);
 
@@ -34,8 +63,7 @@ forwardAuthRouter.get("/forward-auth", (req, res) => {
       res.status(401).json({ error: "Authentication required" });
       return;
     }
-    const nextTarget = encodeURIComponent(safeNextUrl(forwardedUri));
-    res.redirect(302, `/login?next=${nextTarget}`);
+    res.redirect(302, buildLoginRedirect(forwardedHost, forwardedUri));
     return;
   }
 
@@ -56,6 +84,7 @@ forwardAuthRouter.get("/forward-auth", (req, res) => {
       });
       return;
     }
+    const portalHome = config.portalUrl ? `${config.portalUrl}/` : "/";
     res
       .status(403)
       .type("html")
@@ -78,7 +107,7 @@ forwardAuthRouter.get("/forward-auth", (req, res) => {
     <h1>Access Denied</h1>
     <p>Signed in as <strong>${escapeHtml(user.email)}</strong>, but your account does not have permission to access <strong>/${escapeHtml(appSlug)}</strong>.</p>
     <p>Ask an administrator to grant you access in the Finance Portal.</p>
-    <a href="/">Return to Finance Portal</a>
+    <a href="${escapeHtml(portalHome)}">Return to Finance Portal</a>
   </div>
 </body>
 </html>`);

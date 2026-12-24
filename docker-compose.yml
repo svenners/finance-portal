@@ -11,6 +11,8 @@ services:
       DATABASE_PATH: /app/data/portal.db
       SESSION_SECRET: ${SESSION_SECRET:?SESSION_SECRET must be set in .env}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      COOKIE_DOMAIN: ${COOKIE_DOMAIN:-}
+      PORTAL_URL: ${PORTAL_URL:-}
       PORTAL_NAME: ${PORTAL_NAME:-Charlton Shaw Finance}
       TOTP_ISSUER: ${TOTP_ISSUER:-Charlton Shaw Finance}
       SESSION_MAX_AGE_DAYS: ${SESSION_MAX_AGE_DAYS:-30}
